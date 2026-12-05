@@ -11,7 +11,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nicolasbonnici/gorest/database"
+	"github.com/nicolasbonnici/gorest/query"
 )
+
+const translationLogTable = "ai_translation_log"
 
 // Chatter allows Chat calls to be mocked in tests.
 type Chatter interface {
@@ -19,10 +22,10 @@ type Chatter interface {
 }
 
 type AutoTranslator struct {
-	service        Chatter
-	db             database.Database
-	localeProvider LocaleProvider
-	config         *Config
+	service Chatter
+	db      database.Database
+	store   TranslationStore
+	config  *Config
 }
 
 type TranslationResult struct {
@@ -31,12 +34,14 @@ type TranslationResult struct {
 	Failed     []string `json:"failed"`
 }
 
-func NewAutoTranslator(service Chatter, db database.Database, localeProvider LocaleProvider, config *Config) *AutoTranslator {
+// NewAutoTranslator wires the translator. db holds only the plugin's own
+// ai_translation_log table; translations themselves go through store.
+func NewAutoTranslator(service Chatter, db database.Database, store TranslationStore, config *Config) *AutoTranslator {
 	return &AutoTranslator{
-		service:        service,
-		db:             db,
-		localeProvider: localeProvider,
-		config:         config,
+		service: service,
+		db:      db,
+		store:   store,
+		config:  config,
 	}
 }
 
@@ -45,13 +50,17 @@ func (t *AutoTranslator) Translate(ctx context.Context, resourceType, resourceID
 		return &TranslationResult{}, nil
 	}
 
-	targetLocales := t.localeProvider.TargetLocales()
+	targetLocales := t.store.TargetLocales()
 	if len(targetLocales) == 0 {
 		return &TranslationResult{}, nil
 	}
 
-	sourceLocale := t.localeProvider.DefaultLocale()
-	rawContent, err := t.readSourceContent(ctx, resourceType, resourceID, sourceLocale)
+	sourceLocale := t.store.DefaultLocale()
+	resourceUUID, err := uuid.Parse(resourceID)
+	if err != nil {
+		return nil, fmt.Errorf("source translation not found for %s/%s: invalid id: %w", resourceType, resourceID, err)
+	}
+	rawContent, err := t.store.SourceContent(ctx, resourceType, resourceUUID, sourceLocale)
 	if err != nil {
 		return nil, fmt.Errorf("source translation not found for %s/%s locale=%s: %w", resourceType, resourceID, sourceLocale, err)
 	}
@@ -82,7 +91,7 @@ func (t *AutoTranslator) Translate(ctx context.Context, resourceType, resourceID
 				t.logTranslation(ctx, resourceType, resourceID, sourceLocale, locale, contentHash, "error", err.Error())
 				continue
 			}
-			if err := t.upsertTranslation(ctx, resourceType, resourceID, locale, translated, userID); err != nil {
+			if err := t.store.UpsertContent(ctx, resourceType, resourceUUID, locale, translated, userID); err != nil {
 				result.Failed = append(result.Failed, locale)
 				t.logTranslation(ctx, resourceType, resourceID, sourceLocale, locale, contentHash, "error", err.Error())
 				continue
@@ -100,7 +109,7 @@ func (t *AutoTranslator) Translate(ctx context.Context, resourceType, resourceID
 			t.logTranslation(ctx, resourceType, resourceID, sourceLocale, locale, contentHash, "error", "locale missing from batch response")
 			continue
 		}
-		if err := t.upsertTranslation(ctx, resourceType, resourceID, locale, translated, userID); err != nil {
+		if err := t.store.UpsertContent(ctx, resourceType, resourceUUID, locale, translated, userID); err != nil {
 			result.Failed = append(result.Failed, locale)
 			t.logTranslation(ctx, resourceType, resourceID, sourceLocale, locale, contentHash, "error", err.Error())
 			continue
@@ -138,23 +147,22 @@ func (t *AutoTranslator) isAllowed(resourceType string) bool {
 	return false
 }
 
-func (t *AutoTranslator) readSourceContent(ctx context.Context, resourceType, resourceID, locale string) (string, error) {
-	row := t.db.QueryRow(ctx,
-		`SELECT content FROM translations WHERE translatable = $1 AND translatable_id = $2 AND locale = $3 LIMIT 1`,
-		resourceType, resourceID, locale)
-	var content string
-	if err := row.Scan(&content); err != nil {
-		return "", err
-	}
-	return content, nil
-}
-
 func (t *AutoTranslator) isUpToDate(ctx context.Context, resourceType, resourceID, sourceLocale, targetLocale, contentHash string) (bool, error) {
-	row := t.db.QueryRow(ctx,
-		`SELECT source_hash FROM ai_translation_log WHERE translatable = $1 AND translatable_id = $2 AND source_locale = $3 AND target_locale = $4 AND status = 'success' LIMIT 1`,
-		resourceType, resourceID, sourceLocale, targetLocale)
+	sql, args, err := query.New(t.db.Dialect()).
+		Select("source_hash").
+		From(translationLogTable).
+		Where(query.Eq("translatable", resourceType)).
+		Where(query.Eq("translatable_id", resourceID)).
+		Where(query.Eq("source_locale", sourceLocale)).
+		Where(query.Eq("target_locale", targetLocale)).
+		Where(query.Eq("status", "success")).
+		Limit(1).
+		Build()
+	if err != nil {
+		return false, err
+	}
 	var existingHash string
-	if err := row.Scan(&existingHash); err != nil {
+	if err := t.db.QueryRow(ctx, sql, args...).Scan(&existingHash); err != nil {
 		return false, err
 	}
 	return existingHash == contentHash, nil
@@ -227,31 +235,23 @@ func (t *AutoTranslator) translateOne(ctx context.Context, rawContent, sourceLoc
 	return content, nil
 }
 
-func (t *AutoTranslator) upsertTranslation(ctx context.Context, resourceType, resourceID, locale, content string, userID *uuid.UUID) error {
-	now := time.Now()
-	var userIDStr interface{}
-	if userID != nil {
-		userIDStr = userID.String()
-	}
-	_, err := t.db.Exec(ctx,
-		`INSERT INTO translations (id, user_id, translatable, translatable_id, locale, content, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		 ON CONFLICT (translatable_id, translatable, locale) DO UPDATE SET content = $6, updated_at = $8`,
-		uuid.New().String(), userIDStr, resourceType, resourceID, locale, content, now, now)
-	return err
-}
-
 func (t *AutoTranslator) logTranslation(ctx context.Context, resourceType, resourceID, sourceLocale, targetLocale, contentHash, status, errMsg string) {
 	now := time.Now()
-	var errMsgPtr interface{}
+	var errMsgPtr any
 	if errMsg != "" {
 		errMsgPtr = errMsg
 	}
-	_, _ = t.db.Exec(ctx,
-		`INSERT INTO ai_translation_log (id, translatable, translatable_id, source_locale, target_locale, source_hash, status, error_message, translated_at, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		 ON CONFLICT (translatable, translatable_id, source_locale, target_locale) DO UPDATE SET source_hash = $6, status = $7, error_message = $8, translated_at = $9`,
-		uuid.New().String(), resourceType, resourceID, sourceLocale, targetLocale, contentHash, status, errMsgPtr, now, now)
+	sql, args, err := query.New(t.db.Dialect()).
+		Insert(translationLogTable).
+		Columns("id", "translatable", "translatable_id", "source_locale", "target_locale", "source_hash", "status", "error_message", "translated_at", "created_at").
+		Values(uuid.New().String(), resourceType, resourceID, sourceLocale, targetLocale, contentHash, status, errMsgPtr, now, now).
+		OnConflictUpdate([]string{"translatable", "translatable_id", "source_locale", "target_locale"},
+			"source_hash", "status", "error_message", "translated_at").
+		Build()
+	if err != nil {
+		return
+	}
+	_, _ = t.db.Exec(ctx, sql, args...)
 }
 
 func sha256Hash(s string) string {
