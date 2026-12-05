@@ -6,8 +6,11 @@ import (
 
 // GeminiRequest represents a request to the Gemini API
 type GeminiRequest struct {
-	Contents         []GeminiContent         `json:"contents"`
-	GenerationConfig *GeminiGenerationConfig `json:"generationConfig,omitempty"`
+	// SystemInstruction carries the system messages; Gemini has no system
+	// role inside contents.
+	SystemInstruction *GeminiContent          `json:"systemInstruction,omitempty"`
+	Contents          []GeminiContent         `json:"contents"`
+	GenerationConfig  *GeminiGenerationConfig `json:"generationConfig,omitempty"`
 }
 
 // GeminiContent represents content in Gemini format
@@ -53,15 +56,18 @@ type GeminiUsageMetadata struct {
 // mapChatRequest converts a common chat request to Gemini format
 func mapChatRequest(req *providers.ChatRequest) *GeminiRequest {
 	contents := make([]GeminiContent, 0)
+	var system []GeminiPart
 
 	for _, msg := range req.Messages {
-		// Map role: "user" -> "user", "assistant" -> "model", "system" -> prepend to first user message
 		role := msg.Role
-		if role == "assistant" {
+		switch role {
+		case "assistant":
 			role = "model"
-		} else if role == "system" {
-			// Gemini doesn't have a system role, prepend to first user message
-			// For simplicity, we'll skip system messages or prepend them
+		case "system":
+			// These used to be dropped, so every instruction the
+			// auto-translator sent (target locales, JSON-only output) never
+			// reached Gemini.
+			system = append(system, GeminiPart{Text: msg.Content})
 			continue
 		}
 
@@ -73,8 +79,14 @@ func mapChatRequest(req *providers.ChatRequest) *GeminiRequest {
 		})
 	}
 
+	var instruction *GeminiContent
+	if len(system) > 0 {
+		instruction = &GeminiContent{Parts: system}
+	}
+
 	return &GeminiRequest{
-		Contents: contents,
+		SystemInstruction: instruction,
+		Contents:          contents,
 		GenerationConfig: &GeminiGenerationConfig{
 			Temperature:     req.Temperature,
 			MaxOutputTokens: req.MaxTokens,

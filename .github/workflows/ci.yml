@@ -1,96 +1,26 @@
 name: CI
 
 on:
-  push:
-    branches: [ main, develop ]
-    paths-ignore: [ '**.md', 'LICENSE' ]
   pull_request:
-    branches: [ main, develop ]
+    branches: [main]
+    paths-ignore: [ '**.md', 'LICENSE' ]
+  push:
+    branches: [main]
     paths-ignore: [ '**.md', 'LICENSE' ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  # renovate: datasource=github-releases depName=golangci/golangci-lint
-  GOLANGCI_LINT_VERSION: 'v2.15.0'
+permissions:
+  contents: read
 
+# The pipeline lives in core; see gorest/.github/workflows/plugin-ci.yml.
 jobs:
-  quality:
-    name: Quality Checks
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: ${{ env.GOLANGCI_LINT_VERSION }}
-
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-    needs: quality
-
-    # No database services: the suite runs entirely in-process and never reads
-    # POSTGRES_URL or MYSQL_URL, so starting them only paid for image pulls
-    # and health-check waits on every run.
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Set up Go
-      uses: actions/setup-go@v7
-      with:
-        go-version-file: go.mod
-
-    - name: Cache Go modules
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cache/go-build
-          ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-
-
-    - name: Download dependencies
-      run: go mod download
-
-    - name: Run tests
-      env:
-        DATABASE_URL: postgres://postgres:postgres@localhost:5432/gorest_ai_test?sslmode=disable
-      run: go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
-
-    - name: Display coverage
-      run: go tool cover -func=coverage.out
-
-
-  build:
-    name: Build
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [quality, test]
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Set up Go
-      uses: actions/setup-go@v7
-      with:
-        go-version-file: go.mod
-
-    - name: Build
-      run: go build -v ./...
-
-    - name: Build example
-      run: |
-        cd examples/basic
-        go mod tidy
-        go build -v ./...
-
+  ci:
+    name: CI
+    uses: nicolasbonnici/gorest/.github/workflows/plugin-ci.yml@trunk
+    with:
+      security: false
+      benchmark: false
+      build: ${{ github.event_name == 'push' }}

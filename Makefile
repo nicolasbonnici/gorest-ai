@@ -17,7 +17,7 @@ help:
 
 # Run tests
 test:
-	go test -v ./...
+	go test -v -race ./...
 
 # Run tests with coverage
 test-coverage:
