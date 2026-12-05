@@ -9,6 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nicolasbonnici/gorest/database"
+	"github.com/nicolasbonnici/gorest/logger"
+	"github.com/nicolasbonnici/gorest/query"
 
 	"github.com/nicolasbonnici/gorest-ai/cache"
 	"github.com/nicolasbonnici/gorest-ai/providers"
@@ -233,14 +235,14 @@ func (s *Service) storeCacheInDB(ctx context.Context, cacheKey string, response 
 		CreatedAt:        time.Now(),
 	}
 
-	query := `INSERT INTO ai_cache (id, cache_key, provider_name, model, request_type, response_text,
-		prompt_tokens, completion_tokens, total_tokens, hit_count, expires_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
-
-	_, _ = s.db.Exec(ctx, query, cacheEntry.ID.String(), cacheEntry.CacheKey, cacheEntry.ProviderName,
-		cacheEntry.Model, cacheEntry.RequestType, cacheEntry.ResponseText,
-		cacheEntry.PromptTokens, cacheEntry.CompletionTokens, cacheEntry.TotalTokens,
-		cacheEntry.HitCount, cacheEntry.ExpiresAt, cacheEntry.CreatedAt)
+	s.exec(ctx, query.New(s.db.Dialect()).
+		Insert("ai_cache").
+		Columns("id", "cache_key", "provider_name", "model", "request_type", "response_text",
+			"prompt_tokens", "completion_tokens", "total_tokens", "hit_count", "expires_at", "created_at").
+		Values(cacheEntry.ID.String(), cacheEntry.CacheKey, cacheEntry.ProviderName,
+			cacheEntry.Model, cacheEntry.RequestType, cacheEntry.ResponseText,
+			cacheEntry.PromptTokens, cacheEntry.CompletionTokens, cacheEntry.TotalTokens,
+			cacheEntry.HitCount, cacheEntry.ExpiresAt, cacheEntry.CreatedAt))
 }
 
 func (s *Service) recordCacheHit(ctx context.Context, cacheKey string, userID *uuid.UUID) {
@@ -248,8 +250,11 @@ func (s *Service) recordCacheHit(ctx context.Context, cacheKey string, userID *u
 		_ = s.cache.IncrementHit(ctx, cacheKey)
 	}
 
-	query := `UPDATE ai_cache SET hit_count = hit_count + 1, updated_at = $1 WHERE cache_key = $2`
-	_, _ = s.db.Exec(ctx, query, time.Now(), cacheKey)
+	s.exec(ctx, query.New(s.db.Dialect()).
+		Update("ai_cache").
+		Increment("hit_count", 1).
+		Set("updated_at", time.Now()).
+		Where(query.Eq("cache_key", cacheKey)))
 }
 
 func (s *Service) calculateCost(providerName string, totalTokens int) float64 {
@@ -301,20 +306,15 @@ func (s *Service) recordSuccessfulRequest(ctx context.Context, providerName stri
 		CreatedAt:        time.Now(),
 	}
 
-	query := `INSERT INTO ai_requests (id, user_id, provider_id, provider_name, model, request_type,
-		prompt, response_text, prompt_tokens, completion_tokens, total_tokens, cost, duration_ms,
-		status, cached, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
-
-	userIDStr := ""
-	if request.UserID != nil {
-		userIDStr = request.UserID.String()
-	}
-
-	_, _ = s.db.Exec(ctx, query, request.ID.String(), userIDStr, request.ProviderID.String(), request.ProviderName,
-		request.Model, request.RequestType, request.Prompt, request.ResponseText,
-		request.PromptTokens, request.CompletionTokens, request.TotalTokens,
-		request.Cost, request.DurationMs, request.Status, request.Cached, request.CreatedAt)
+	s.exec(ctx, query.New(s.db.Dialect()).
+		Insert("ai_requests").
+		Columns("id", "user_id", "provider_id", "provider_name", "model", "request_type",
+			"prompt", "response_text", "prompt_tokens", "completion_tokens", "total_tokens", "cost", "duration_ms",
+			"status", "cached", "created_at").
+		Values(request.ID.String(), userIDValue(request.UserID), request.ProviderID.String(), request.ProviderName,
+			request.Model, request.RequestType, request.Prompt, request.ResponseText,
+			request.PromptTokens, request.CompletionTokens, request.TotalTokens,
+			request.Cost, request.DurationMs, request.Status, request.Cached, request.CreatedAt))
 }
 
 func (s *Service) recordFailedRequest(ctx context.Context, providerName string, req *ChatRequestDTO,
@@ -343,18 +343,13 @@ func (s *Service) recordFailedRequest(ctx context.Context, providerName string, 
 		CreatedAt:    time.Now(),
 	}
 
-	query := `INSERT INTO ai_requests (id, user_id, provider_id, provider_name, model, request_type,
-		prompt, status, error_message, duration_ms, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
-
-	userIDStr := ""
-	if request.UserID != nil {
-		userIDStr = request.UserID.String()
-	}
-
-	_, _ = s.db.Exec(ctx, query, request.ID.String(), userIDStr, request.ProviderID.String(), request.ProviderName,
-		request.Model, request.RequestType, request.Prompt, request.Status,
-		request.ErrorMessage, request.DurationMs, request.CreatedAt)
+	s.exec(ctx, query.New(s.db.Dialect()).
+		Insert("ai_requests").
+		Columns("id", "user_id", "provider_id", "provider_name", "model", "request_type",
+			"prompt", "status", "error_message", "duration_ms", "created_at").
+		Values(request.ID.String(), userIDValue(request.UserID), request.ProviderID.String(), request.ProviderName,
+			request.Model, request.RequestType, request.Prompt, request.Status,
+			request.ErrorMessage, request.DurationMs, request.CreatedAt))
 }
 
 func (s *Service) updateQuota(ctx context.Context, userID uuid.UUID, tokensUsed int) error {
@@ -367,4 +362,26 @@ func (s *Service) CheckQuota(ctx context.Context, userID uuid.UUID) (bool, error
 	}
 
 	return true, nil
+}
+
+// exec runs a best-effort audit or cache write. A failure is logged, never
+// returned: a lost audit row must not fail the request that produced it.
+func (s *Service) exec(ctx context.Context, b interface{ Build() (string, []any, error) }) {
+	sql, args, err := b.Build()
+	if err == nil {
+		_, err = s.db.Exec(ctx, sql, args...)
+	}
+	if err != nil {
+		logger.Log.Warn("AI bookkeeping write failed", "error", err)
+	}
+}
+
+// userIDValue stores an anonymous request's user as NULL. The raw SQL this
+// replaced wrote "", which a uuid column rejects, so every anonymous request
+// silently lost its audit row.
+func userIDValue(id *uuid.UUID) any {
+	if id == nil {
+		return nil
+	}
+	return id.String()
 }

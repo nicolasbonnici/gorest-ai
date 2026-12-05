@@ -3,7 +3,9 @@ package ai
 import (
 	"fmt"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/nicolasbonnici/gorest/database"
+	"github.com/nicolasbonnici/gorest/rbac"
 )
 
 type Config struct {
@@ -34,10 +36,25 @@ type Config struct {
 	RetainAuditDays      int               `json:"retain_audit_days" yaml:"retain_audit_days"`
 	AutoTranslate        bool              `json:"auto_translate" yaml:"auto_translate"`
 	AllowedResourceTypes []string          `json:"allowed_resource_types" yaml:"allowed_resource_types"`
+
+	// Translating a resource calls a paid provider and writes translations,
+	// so it requires one of WriteRoles or the superuser role.
+	WriteRoles    []string            `json:"write_roles" yaml:"write_roles"`
+	SuperuserRole string              `json:"superuser_role" yaml:"superuser_role"`
+	RoleHierarchy map[string][]string `json:"role_hierarchy" yaml:"role_hierarchy"`
+
+	// AuthMiddleware comes from the host's auth config, not from YAML.
+	AuthMiddleware fiber.Handler `json:"-" yaml:"-"`
 }
 
 func DefaultConfig() Config {
-	return Config{
+	var c Config
+	c.SetDefaults()
+	return c
+}
+
+func (c *Config) SetDefaults() {
+	*c = Config{
 		DefaultProvider:    "anthropic",
 		EnabledProviders:   []string{"anthropic", "openai", "gemini", "mistral"},
 		EnableCache:        true,
@@ -54,6 +71,17 @@ func DefaultConfig() Config {
 		AllowAnonymous:     false,
 		EnableAudit:        true,
 		RetainAuditDays:    90,
+		WriteRoles:         []string{"writer"},
+		SuperuserRole:      "admin",
+	}
+}
+
+func (c *Config) chains() rbac.ChainConfig {
+	return rbac.ChainConfig{
+		AuthMiddleware: c.AuthMiddleware,
+		RoleHierarchy:  c.RoleHierarchy,
+		SuperuserRole:  c.SuperuserRole,
+		WriteRoles:     c.WriteRoles,
 	}
 }
 
@@ -137,10 +165,6 @@ func (c *Config) Validate() error {
 
 	if c.EnableAudit && c.RetainAuditDays <= 0 {
 		return fmt.Errorf("retain_audit_days must be greater than 0 when audit is enabled")
-	}
-
-	if c.Database == nil {
-		return fmt.Errorf("database connection is required")
 	}
 
 	return nil
